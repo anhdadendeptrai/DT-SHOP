@@ -4,6 +4,8 @@ import { createAdminClient } from '@/lib/supabase/server'
 import {
   hashLicenseKey,
   signLicenseJwt,
+  computeTokenTtlSeconds,
+  matchesProductScope,
 } from '@/lib/license'
 import { checkRateLimit } from '@/lib/rate-limit'
 
@@ -11,11 +13,16 @@ const activateSchema = z.object({
   key: z.string().min(16),
   hwid: z.string().min(4),
   device_name: z.string().default('PC-User'),
+  product_id: z.string().trim().min(1).optional(),
+  product_slug: z.string().trim().min(1).optional(),
 })
 
 export async function POST(request: Request) {
   try {
-    const ip = request.headers.get('x-forwarded-for') || '127.0.0.1'
+    const ip =
+      request.headers.get('x-forwarded-for')?.split(',')[0].trim() ||
+      request.headers.get('x-real-ip') ||
+      '127.0.0.1'
     const rateLimit = checkRateLimit(`activate:${ip}`, 15, 60000)
 
     if (!rateLimit.allowed) {
@@ -43,7 +50,7 @@ export async function POST(request: Request) {
       )
     }
 
-    const { key, hwid, device_name } = validation.data
+    const { key, hwid, device_name, product_id, product_slug } = validation.data
     const keyHash = hashLicenseKey(key)
     const supabase = await createAdminClient()
 
@@ -69,6 +76,35 @@ export async function POST(request: Request) {
           message: 'Mã License Key không tồn tại hoặc không chính xác.',
         },
         { status: 404 }
+      )
+    }
+
+    // 0. Kiểm tra key có thuộc đúng phần mềm (product_id / product_slug) hay không
+    if (!matchesProductScope(license, { product_id, product_slug })) {
+      try {
+        await (supabase.from('audit_logs') as any).insert({
+          user_id: license.user_id,
+          action: 'activate_failed_product_mismatch',
+          entity_type: 'license',
+          entity_id: license.id,
+          ip_address: ip,
+          metadata: {
+            hwid,
+            expected_product_id: product_id || null,
+            expected_product_slug: product_slug || null,
+            actual_product_id: license.product_id,
+            actual_product_slug: license.products?.slug || null,
+          },
+        })
+      } catch {}
+
+      return NextResponse.json(
+        {
+          success: false,
+          error: 'PRODUCT_MISMATCH',
+          message: 'License Key này không dành cho phần mềm hiện tại.',
+        },
+        { status: 403 }
       )
     }
 
@@ -168,6 +204,7 @@ export async function POST(request: Request) {
     }
 
     const jwtSecret = process.env.LICENSE_JWT_SECRET || 'dt-shop-default-license-secret-32-chars'
+    const ttlSeconds = computeTokenTtlSeconds(effectiveExpiresAt, 86400)
     const token = signLicenseJwt(
       {
         license_id: license.id,
@@ -176,7 +213,7 @@ export async function POST(request: Request) {
         expires_at: effectiveExpiresAt,
       },
       jwtSecret,
-      86400
+      ttlSeconds
     )
 
     try {
@@ -203,6 +240,7 @@ export async function POST(request: Request) {
       token,
       product: {
         id: license.products?.id,
+        slug: license.products?.slug,
         name: license.products?.name,
         version: license.products?.version,
       },

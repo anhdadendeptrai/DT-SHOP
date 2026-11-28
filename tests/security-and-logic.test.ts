@@ -19,6 +19,8 @@ import {
   generateZaloOrderCode,
   generateSecureLicenseKey,
   hashLicenseKey,
+  computeTokenTtlSeconds,
+  matchesProductScope,
 } from '../src/lib/license.ts'
 import { toSlug, estimateReadTime } from '../src/lib/utils.ts'
 import {
@@ -220,4 +222,40 @@ test('9. Bảo mật trước khi public: không lộ ADMIN_PATH ra client/robot
 
   const quoteCode = fs.readFileSync(path.join(ROOT, 'src/app/api/quote/route.ts'), 'utf8')
   assert.match(quoteCode, /checkRateLimit/)
+})
+
+test('10. License API & SDK: khóa theo sản phẩm (product_id/slug), giới hạn JWT exp theo expires_at & sửa bug SDK', () => {
+  // 1. computeTokenTtlSeconds không vượt quá thời hạn thực của license
+  assert.equal(computeTokenTtlSeconds(null, 86400), 86400)
+  const twoHoursLater = new Date(Date.now() + 2 * 3600 * 1000).toISOString()
+  const ttl = computeTokenTtlSeconds(twoHoursLater, 86400)
+  assert.ok(ttl > 7000 && ttl <= 7200)
+
+  // 2. matchesProductScope chặn dùng nhầm key giữa các tool
+  const lic = { product_id: 'prod-a', products: { id: 'prod-a', slug: 'tool-a' } }
+  assert.equal(matchesProductScope(lic, {}), true)
+  assert.equal(matchesProductScope(lic, { product_id: 'prod-a', product_slug: 'tool-a' }), true)
+  assert.equal(matchesProductScope(lic, { product_id: 'prod-b' }), false)
+  assert.equal(matchesProductScope(lic, { product_slug: 'tool-b' }), false)
+
+  // 3. Kiểm tra API & SDK đã đồng bộ product_id/product_slug, VerifyAsync & Python _http_post
+  const activateApi = fs.readFileSync(path.join(ROOT, 'src/app/api/license/activate/route.ts'), 'utf8')
+  assert.match(activateApi, /matchesProductScope/)
+  assert.match(activateApi, /computeTokenTtlSeconds/)
+  assert.match(activateApi, /PRODUCT_MISMATCH/)
+
+  const verifyApi = fs.readFileSync(path.join(ROOT, 'src/app/api/license/verify/route.ts'), 'utf8')
+  assert.match(verifyApi, /matchesProductScope/)
+  assert.match(verifyApi, /computeTokenTtlSeconds/)
+  assert.match(verifyApi, /PRODUCT_MISMATCH/)
+
+  const csharpSdk = fs.readFileSync(path.join(ROOT, 'sdk/csharp/DtShopLicense.cs'), 'utf8')
+  assert.equal(csharpSdk.includes('res.Success && res.Valid'), false)
+  assert.match(csharpSdk, /MachineGuid/)
+  assert.match(csharpSdk, /product_slug/)
+
+  const pythonSdk = fs.readFileSync(path.join(ROOT, 'sdk/python/dt_shop_license.py'), 'utf8')
+  assert.match(pythonSdk, /DtShopLicenseNetworkError/)
+  assert.match(pythonSdk, /MachineGuid/)
+  assert.match(pythonSdk, /product_slug/)
 })

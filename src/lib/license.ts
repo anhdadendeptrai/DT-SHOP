@@ -158,3 +158,40 @@ export function verifyLicenseJwt(
     return { valid: false, reason: 'PARSE_ERROR' }
   }
 }
+
+/**
+ * Giới hạn thời gian sống của JWT offline không bao giờ vượt quá thời hạn thực của License Key
+ */
+export function computeTokenTtlSeconds(
+  expiresAt?: string | null,
+  maxSeconds: number = 86400
+): number {
+  if (!expiresAt) return maxSeconds
+  const expiresMs = new Date(expiresAt).getTime()
+  if (!Number.isFinite(expiresMs)) return maxSeconds
+  const remainingSeconds = Math.floor((expiresMs - Date.now()) / 1000)
+  return Math.max(1, Math.min(maxSeconds, remainingSeconds))
+}
+
+/**
+ * Kiểm tra License Key có thuộc đúng sản phẩm/tool đang yêu cầu hay không.
+ * Nếu caller không gửi product_id / product_slug (vd: ô Kiểm tra Key công khai trên trang chủ) thì bỏ qua bước khóa theo tool.
+ */
+export function matchesProductScope(
+  license: {
+    product_id?: string | null
+    products?: { id?: string | null; slug?: string | null } | null
+  },
+  expected?: { product_id?: string | null; product_slug?: string | null }
+): boolean {
+  const expectedId = expected?.product_id?.trim()
+  const expectedSlug = expected?.product_slug?.trim()
+
+  if (expectedId && license.product_id !== expectedId) {
+    return false
+  }
+  if (expectedSlug && license.products?.slug !== expectedSlug) {
+    return false
+  }
+  return true
+}

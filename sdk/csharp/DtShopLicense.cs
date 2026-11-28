@@ -1,21 +1,30 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Linq;
+using System.Net;
 using System.Net.Http;
+using System.Net.NetworkInformation;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Win32;
 
 namespace DtShop.Security
 {
     /// <summary>
-    /// DT SHOP - C# License SDK (.NET 6.0 / .NET Framework 4.8+)
-    /// Thương hiệu: DT SHOP (Đỗ Đức Trí) - Website: https://dtshop.vn
+    /// DT SHOP - C# License SDK (.NET 6.0+ / .NET Framework 4.8+)
+    /// Thương hiệu: DT SHOP (Đỗ Đức Trí)
     /// </summary>
     public class DtShopLicense
     {
         private readonly string _apiUrl;
+        private readonly string? _productSlug;
+        private readonly string? _productId;
+        private readonly bool _allowOfflineCache;
         private readonly string _cacheFile;
         private readonly HttpClient _http;
         private Timer? _backgroundTimer;
@@ -25,56 +34,112 @@ namespace DtShop.Security
 
         public event Action? OnLicenseInvalid;
 
-        public DtShopLicense(string apiUrl = "https://dtshop.vn", string cacheFile = ".license_token.dat")
+        public DtShopLicense(
+            string apiUrl = "https://dt-shop.vercel.app",
+            string? productSlug = null,
+            string? productId = null,
+            bool allowOfflineCache = false,
+            string cacheFile = ".license_token.dat")
         {
             _apiUrl = apiUrl.TrimEnd('/');
+            _productSlug = string.IsNullOrWhiteSpace(productSlug) ? null : productSlug.Trim();
+            _productId = string.IsNullOrWhiteSpace(productId) ? null : productId.Trim();
+            _allowOfflineCache = allowOfflineCache;
             _cacheFile = cacheFile;
             _http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
-            _http.DefaultRequestHeaders.Add("User-Agent", "DT-SHOP-CSharp-SDK/1.0");
+            _http.DefaultRequestHeaders.Add("User-Agent", "DT-SHOP-CSharp-SDK/1.1");
 
             Hwid = GetMachineHwid();
             DeviceName = Environment.MachineName;
         }
 
         /// <summary>
-        /// Tạo HWID duy nhất từ thông tin bo mạch, tên máy và CPU
+        /// Tạo HWID ổn định và khó trùng (ưu tiên Windows MachineGuid + thông tin máy)
         /// </summary>
         public static string GetMachineHwid()
         {
-            string raw = $"{Environment.MachineName}-{Environment.OSVersion}-{Environment.ProcessorCount}";
+            string? machineGuid = GetWindowsMachineGuid();
+            string raw;
+
+            if (!string.IsNullOrEmpty(machineGuid))
+            {
+                raw = $"{machineGuid}-{Environment.MachineName}-{Environment.ProcessorCount}";
+            }
+            else
+            {
+                string macs = string.Join(",",
+                    NetworkInterface.GetAllNetworkInterfaces()
+                        .Where(n => n.NetworkInterfaceType != NetworkInterfaceType.Loopback && n.OperationalStatus == OperationalStatus.Up)
+                        .Select(n => n.GetPhysicalAddress().ToString())
+                        .Where(m => !string.IsNullOrEmpty(m))
+                        .OrderBy(m => m, StringComparer.Ordinal));
+
+                raw = $"{Environment.MachineName}-{Environment.ProcessorCount}-{macs}";
+            }
+
             using var sha = SHA256.Create();
             byte[] bytes = sha.ComputeHash(Encoding.UTF8.GetBytes(raw));
-            return Convert.ToHexString(bytes).Substring(0, 32);
+            return BitConverter.ToString(bytes).Replace("-", "").Substring(0, 32);
+        }
+
+        private static string? GetWindowsMachineGuid()
+        {
+            if (Environment.OSVersion.Platform != PlatformID.Win32NT) return null;
+            try
+            {
+                using var baseKey = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+                using var subKey = baseKey.OpenSubKey(@"SOFTWARE\Microsoft\Cryptography");
+                return subKey?.GetValue("MachineGuid")?.ToString()?.Trim();
+            }
+            catch
+            {
+                return null;
+            }
         }
 
         /// <summary>
-        /// Kích hoạt License Key cho máy hiện tại
+        /// Kích hoạt License Key cho máy hiện tại và đúng phần mềm
         /// </summary>
         public async Task<LicenseResult> ActivateAsync(string licenseKey)
         {
-            string cleanKey = licenseKey.Trim().ToUpper();
-            var payload = new
+            string cleanKey = licenseKey.Trim().ToUpperInvariant();
+            var payload = new Dictionary<string, object?>
             {
-                key = cleanKey,
-                hwid = Hwid,
-                device_name = DeviceName
+                ["key"] = cleanKey,
+                ["hwid"] = Hwid,
+                ["device_name"] = DeviceName
             };
+            if (_productId != null) payload["product_id"] = _productId;
+            if (_productSlug != null) payload["product_slug"] = _productSlug;
 
-            var res = await PostJsonAsync("/api/license/activate", payload);
-            if (res.Success && !string.IsNullOrEmpty(res.Token))
+            try
             {
-                try
+                var (_, res) = await PostJsonAsync("/api/license/activate", payload);
+                if (res.Success)
                 {
-                    var cacheData = new { token = res.Token, key = cleanKey, hwid = Hwid };
-                    await File.WriteAllTextAsync(_cacheFile, JsonSerializer.Serialize(cacheData));
+                    if (!MatchesConfiguredProduct(res.Product?.Id, res.Product?.Slug))
+                    {
+                        return new LicenseResult
+                        {
+                            Success = false,
+                            Valid = false,
+                            Status = "product_mismatch",
+                            Message = "License Key này không dành cho phần mềm hiện tại."
+                        };
+                    }
+
+                    await SaveCacheAsync(cleanKey, res.Token);
                 }
-                catch { }
+                return res;
             }
-            return res;
+            catch (Exception ex)
+            {
+                return new LicenseResult { Success = false, Message = $"Lỗi kết nối: {ex.Message}" };
+            }
         }
 
         /// <summary>
-        /// Xác thực bản quyền online với server
+        /// Xác thực bản quyền với server (mặc định bắt buộc online; chỉ fallback cache nếu allowOfflineCache = true)
         /// </summary>
         public async Task<bool> VerifyAsync(string? licenseKey = null)
         {
@@ -95,22 +160,79 @@ namespace DtShop.Security
 
             if (string.IsNullOrEmpty(keyToCheck)) return false;
 
-            var payload = new { key = keyToCheck.Trim().ToUpper(), hwid = Hwid };
+            string cleanKey = keyToCheck.Trim().ToUpperInvariant();
+            var payload = new Dictionary<string, object?>
+            {
+                ["key"] = cleanKey,
+                ["hwid"] = Hwid
+            };
+            if (_productId != null) payload["product_id"] = _productId;
+            if (_productSlug != null) payload["product_slug"] = _productSlug;
 
             try
             {
-                var res = await PostJsonAsync("/api/license/verify", payload);
-                return res.Success && res.Valid;
+                var (statusCode, res) = await PostJsonAsync("/api/license/verify", payload);
+
+                // Server trả 4xx (key sai, khóa, hết hạn, sai tool, chưa kích hoạt máy) -> từ chối ngay
+                if ((int)statusCode >= 400 && (int)statusCode < 500)
+                {
+                    return false;
+                }
+
+                if (res.Valid && MatchesConfiguredProduct(res.ProductId, res.ProductSlug))
+                {
+                    await SaveCacheAsync(cleanKey, res.Token);
+                    return true;
+                }
+
+                return false;
+            }
+            catch (HttpRequestException)
+            {
+                return _allowOfflineCache && VerifyOfflineCache();
+            }
+            catch (TaskCanceledException)
+            {
+                return _allowOfflineCache && VerifyOfflineCache();
             }
             catch
             {
-                // Mất mạng tạm thời -> Kiểm tra token JWT offline cache
-                return VerifyOfflineCache();
+                return false;
             }
         }
 
+        private bool MatchesConfiguredProduct(string? productId, string? productSlug)
+        {
+            if (_productId != null && !string.Equals(productId, _productId, StringComparison.Ordinal))
+            {
+                return false;
+            }
+            if (_productSlug != null && !string.Equals(productSlug, _productSlug, StringComparison.Ordinal))
+            {
+                return false;
+            }
+            return true;
+        }
+
+        private async Task SaveCacheAsync(string cleanKey, string? token)
+        {
+            if (string.IsNullOrEmpty(token)) return;
+            try
+            {
+                var cacheData = new
+                {
+                    token,
+                    key = cleanKey,
+                    hwid = Hwid,
+                    last_verified_at = DateTimeOffset.UtcNow.ToUnixTimeSeconds()
+                };
+                await File.WriteAllTextAsync(_cacheFile, JsonSerializer.Serialize(cacheData));
+            }
+            catch { }
+        }
+
         /// <summary>
-        /// Kiểm tra token offline nếu máy tính tạm mất kết nối mạng
+        /// Kiểm tra token offline nếu máy tính tạm mất kết nối mạng (chỉ chạy khi allowOfflineCache = true)
         /// </summary>
         private bool VerifyOfflineCache()
         {
@@ -120,6 +242,10 @@ namespace DtShop.Security
                 string json = File.ReadAllText(_cacheFile);
                 using var doc = JsonDocument.Parse(json);
                 string token = doc.RootElement.GetProperty("token").GetString() ?? "";
+                long lastVerifiedAt = doc.RootElement.TryGetProperty("last_verified_at", out var lva)
+                    ? lva.GetInt64()
+                    : 0;
+
                 var parts = token.Split('.');
                 if (parts.Length != 3) return false;
 
@@ -128,11 +254,38 @@ namespace DtShop.Security
                 string payloadJson = Encoding.UTF8.GetString(Convert.FromBase64String(payloadBase64));
 
                 using var payloadDoc = JsonDocument.Parse(payloadJson);
-                long exp = payloadDoc.RootElement.GetProperty("exp").GetInt64();
-                string hwid = payloadDoc.RootElement.GetProperty("hwid").GetString() ?? "";
-
                 long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-                return exp > now && hwid == Hwid;
+
+                // Chặn lùi đồng hồ hệ thống
+                if (lastVerifiedAt > 0 && now + 60 < lastVerifiedAt) return false;
+
+                long exp = payloadDoc.RootElement.GetProperty("exp").GetInt64();
+                if (exp <= now) return false;
+
+                string hwid = payloadDoc.RootElement.GetProperty("hwid").GetString() ?? "";
+                if (hwid != Hwid) return false;
+
+                if (_productId != null)
+                {
+                    string tokenProductId = payloadDoc.RootElement.TryGetProperty("product_id", out var pid)
+                        ? pid.GetString() ?? ""
+                        : "";
+                    if (tokenProductId != _productId) return false;
+                }
+
+                if (payloadDoc.RootElement.TryGetProperty("expires_at", out var expAtProp) &&
+                    expAtProp.ValueKind == JsonValueKind.String)
+                {
+                    string? expAtStr = expAtProp.GetString();
+                    if (!string.IsNullOrEmpty(expAtStr) &&
+                        DateTimeOffset.TryParse(expAtStr, out var expAtDate) &&
+                        expAtDate.ToUnixTimeSeconds() <= now)
+                    {
+                        return false;
+                    }
+                }
+
+                return true;
             }
             catch
             {
@@ -145,13 +298,20 @@ namespace DtShop.Security
         /// </summary>
         public async Task<bool> DeactivateAsync(string licenseKey)
         {
-            var payload = new { key = licenseKey.Trim().ToUpper(), hwid = Hwid };
-            var res = await PostJsonAsync("/api/license/deactivate", payload);
-            if (File.Exists(_cacheFile))
+            var payload = new { key = licenseKey.Trim().ToUpperInvariant(), hwid = Hwid };
+            try
             {
-                try { File.Delete(_cacheFile); } catch { }
+                var (_, res) = await PostJsonAsync("/api/license/deactivate", payload);
+                if (File.Exists(_cacheFile))
+                {
+                    try { File.Delete(_cacheFile); } catch { }
+                }
+                return res.Success;
             }
-            return res.Success;
+            catch
+            {
+                return false;
+            }
         }
 
         /// <summary>
@@ -169,24 +329,27 @@ namespace DtShop.Security
             }, null, TimeSpan.FromMinutes(intervalMinutes), TimeSpan.FromMinutes(intervalMinutes));
         }
 
-        private async Task<LicenseResult> PostJsonAsync(string endpoint, object data)
+        private async Task<(HttpStatusCode StatusCode, LicenseResult Result)> PostJsonAsync(string endpoint, object data)
         {
             string url = $"{_apiUrl}{endpoint}";
             string jsonBody = JsonSerializer.Serialize(data);
             using var content = new StringContent(jsonBody, Encoding.UTF8, "application/json");
 
-            try
-            {
-                var response = await _http.PostAsync(url, content);
-                string respJson = await response.Content.ReadAsStringAsync();
-                return JsonSerializer.Deserialize<LicenseResult>(respJson, new JsonSerializerOptions { PropertyNameCaseInsensitive = true })
-                    ?? new LicenseResult { Success = false, Message = "Dữ liệu máy chủ rỗng" };
-            }
-            catch (Exception ex)
-            {
-                return new LicenseResult { Success = false, Message = $"Lỗi kết nối: {ex.Message}" };
-            }
+            var response = await _http.PostAsync(url, content);
+            string respJson = await response.Content.ReadAsStringAsync();
+            var parsed = JsonSerializer.Deserialize<LicenseResult>(respJson, new JsonSerializerOptions { PropertyNameCaseInsensitive = true })
+                ?? new LicenseResult { Success = false, Valid = false, Message = "Dữ liệu máy chủ rỗng" };
+
+            return (response.StatusCode, parsed);
         }
+    }
+
+    public class LicenseProductInfo
+    {
+        public string? Id { get; set; }
+        public string? Slug { get; set; }
+        public string? Name { get; set; }
+        public string? Version { get; set; }
     }
 
     public class LicenseResult
@@ -194,7 +357,15 @@ namespace DtShop.Security
         public bool Success { get; set; }
         public bool Valid { get; set; }
         public string? Status { get; set; }
+        public string? Error { get; set; }
         public string? Message { get; set; }
         public string? Token { get; set; }
+        public LicenseProductInfo? Product { get; set; }
+
+        [JsonPropertyName("product_id")]
+        public string? ProductId { get; set; }
+
+        [JsonPropertyName("product_slug")]
+        public string? ProductSlug { get; set; }
     }
 }

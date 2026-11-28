@@ -4,17 +4,24 @@ import { createAdminClient } from '@/lib/supabase/server'
 import {
   hashLicenseKey,
   signLicenseJwt,
+  computeTokenTtlSeconds,
+  matchesProductScope,
 } from '@/lib/license'
 import { checkRateLimit } from '@/lib/rate-limit'
 
 const verifySchema = z.object({
   key: z.string().min(16),
   hwid: z.string().optional(),
+  product_id: z.string().trim().min(1).optional(),
+  product_slug: z.string().trim().min(1).optional(),
 })
 
 export async function POST(request: Request) {
   try {
-    const ip = request.headers.get('x-forwarded-for') || '127.0.0.1'
+    const ip =
+      request.headers.get('x-forwarded-for')?.split(',')[0].trim() ||
+      request.headers.get('x-real-ip') ||
+      '127.0.0.1'
     const rateLimit = checkRateLimit(`verify:${ip}`, 30, 60000)
 
     if (!rateLimit.allowed) {
@@ -38,7 +45,7 @@ export async function POST(request: Request) {
       )
     }
 
-    const { key, hwid } = validation.data
+    const { key, hwid, product_id, product_slug } = validation.data
     const keyHash = hashLicenseKey(key)
 
     const supabase = await createAdminClient()
@@ -51,6 +58,7 @@ export async function POST(request: Request) {
     if (licError || !license) {
       return NextResponse.json(
         {
+          success: false,
           valid: false,
           status: 'invalid',
           message: 'License Key không tồn tại trên hệ thống.',
@@ -59,9 +67,24 @@ export async function POST(request: Request) {
       )
     }
 
+    // Kiểm tra key có thuộc đúng phần mềm (product_id / product_slug) hay không
+    if (!matchesProductScope(license, { product_id, product_slug })) {
+      return NextResponse.json(
+        {
+          success: false,
+          valid: false,
+          status: 'product_mismatch',
+          error: 'PRODUCT_MISMATCH',
+          message: 'License Key này không dành cho phần mềm hiện tại.',
+        },
+        { status: 403 }
+      )
+    }
+
     // Kiểm tra trạng thái khóa
     if (license.status === 'locked') {
       return NextResponse.json({
+        success: false,
         valid: false,
         status: 'locked',
         message: 'License Key đã bị khóa.',
@@ -80,6 +103,7 @@ export async function POST(request: Request) {
         }
 
         return NextResponse.json({
+          success: false,
           valid: false,
           status: 'expired',
           message: 'License Key đã hết hạn sử dụng.',
@@ -100,6 +124,7 @@ export async function POST(request: Request) {
       if (!activation) {
         return NextResponse.json(
           {
+            success: false,
             valid: false,
             status: 'unbound_device',
             message: 'Thiết bị này chưa được kích hoạt cho key. Vui lòng gọi API activate.',
@@ -114,8 +139,9 @@ export async function POST(request: Request) {
         .eq('id', activation.id)
     }
 
-    // Cấp mới signed token offline
+    // Cấp mới signed token offline (giới hạn exp không vượt quá expires_at của license)
     const jwtSecret = process.env.LICENSE_JWT_SECRET || 'dt-shop-default-license-secret-32-chars'
+    const ttlSeconds = computeTokenTtlSeconds(license.expires_at, 86400)
     const token = signLicenseJwt(
       {
         license_id: license.id,
@@ -124,13 +150,16 @@ export async function POST(request: Request) {
         expires_at: license.expires_at,
       },
       jwtSecret,
-      86400
+      ttlSeconds
     )
 
     return NextResponse.json({
+      success: true,
       valid: true,
       status: 'active',
       message: 'License Key hợp lệ và đang hoạt động.',
+      product_id: license.product_id,
+      product_slug: license.products?.slug,
       product_name: license.products?.name,
       plan_name: license.plans?.name,
       expires_at: license.expires_at,
