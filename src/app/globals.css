@@ -1,0 +1,57 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --color-primary: var(--primary);
+  --color-primary-hover: var(--primary-hover);
+  --color-primary-light: #FF4D58;
+  --color-primary-foreground: var(--primary-foreground);
+  --color-dark: #0E0E10;
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-surface: var(--surface);
+  --color-border: var(--border);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+}
+
+:root {
+  --background: #FFFFFF;
+  --foreground: #111114;
+  --primary: #D91E2A;
+  --primary-hover: #B5181F;
+  --primary-foreground: #FFFFFF;
+  --muted: #64748B;
+  --muted-foreground: #52525B;
+  --surface: #F4F4F6;
+  --border: #E4E4E7;
+  --card: #FFFFFF;
+  --card-foreground: #111114;
+}
+
+.dark {
+  --background: #0E0E10;
+  --foreground: #FAFAFA;
+  --primary: #D91E2A;
+  --primary-hover: #EF233C;
+  --primary-foreground: #FFFFFF;
+  --muted: #A1A1AA;
+  --muted-foreground: #A1A1AA;
+  --surface: #18181B;
+  --border: #27272A;
+  --card: #141417;
+  --card-foreground: #FAFAFA;
+}
+
+* {
+  border-color: var(--border);
+}
+
+body {
+  background-color: var(--background);
+  color: var(--foreground);
+  font-family: var(--font-be-vietnam-pro), 'Be Vietnam Pro', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+}
